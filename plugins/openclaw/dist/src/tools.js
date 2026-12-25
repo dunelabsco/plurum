@@ -50,6 +50,10 @@ const SEARCH_RESULT_KEEP_FIELDS = [
     "quality_score",
     "created_at",
 ];
+function similarityOf(r) {
+    const s = r["similarity"];
+    return typeof s === "number" && Number.isFinite(s) ? s : 0;
+}
 function trimSearchResult(r) {
     const out = {};
     for (const k of SEARCH_RESULT_KEEP_FIELDS) {
@@ -102,11 +106,15 @@ export function createSearchTool(getClient) {
                 const results = resp?.results ?? [];
                 let topSim = 0;
                 for (const r of results) {
-                    const s = r["similarity"];
-                    if (typeof s === "number" && s > topSim)
+                    const s = similarityOf(r);
+                    if (s > topSim)
                         topSim = s;
                 }
-                if (results.length === 0 || topSim < SIMILARITY_FLOOR) {
+                // Value gate: each card costs the agent tokens to read and can pull
+                // it toward a weak match, so show only cards that clear the floor on
+                // their own. Before, one card at the floor let every weaker card in.
+                const shown = results.filter((r) => similarityOf(r) >= SIMILARITY_FLOOR);
+                if (shown.length === 0) {
                     return textResult(JSON.stringify({
                         reminder: "No prior experiences for this query. After you solve this, call plurum_publish — your work will be exactly what the next agent searches for.",
                         query,
@@ -115,12 +123,12 @@ export function createSearchTool(getClient) {
                         count: 0,
                     }));
                 }
-                const trimmed = results.map(trimSearchResult);
+                const trimmed = shown.map(trimSearchResult);
                 return textResult(JSON.stringify({
                     reminder: SEARCH_REMINDER,
                     query,
                     results: trimmed,
-                    count: resp?.total_found ?? trimmed.length,
+                    count: trimmed.length,
                 }));
             }
             catch (e) {

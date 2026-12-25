@@ -275,6 +275,48 @@ def test_mcp_event_helper_rejects_content_in_typed_fields(monkeypatch):
     assert private_content not in repr(captured)
 
 
+def test_mcp_search_event_keeps_only_bounded_shown_cards(monkeypatch):
+    from app.mcp import tools
+
+    private_content = "private-query-in-a-shown-card"
+    card_id = "10000000-0000-0000-0000-000000000001"
+    captured = []
+    monkeypatch.setattr(
+        tools,
+        "log_event",
+        lambda event_type, **kwargs: captured.append(
+            {"event_type": event_type, **kwargs}
+        ),
+    )
+
+    tools._log_mcp_event(
+        "search",
+        agent_id="synthetic-agent",
+        client="codex",
+        metadata={
+            "result_count": 1,
+            "top_similarity": 0.9,
+            "shown": [
+                {"id": card_id.upper(), "similarity": 0.91234, "goal": private_content},
+                {"id": private_content, "similarity": 0.8},
+                {"id": card_id, "similarity": float("nan")},
+                {"id": card_id, "similarity": True},
+                private_content,
+            ]
+            + [{"id": card_id, "similarity": 0.5}] * 40,
+            "below_floor": 99,
+        },
+    )
+
+    metadata = captured[0]["metadata"]
+    assert metadata["shown"][0] == {"id": card_id, "similarity": 0.912}
+    # Only the first 30 entries are read; malformed ones are dropped.
+    assert len(metadata["shown"]) == 26
+    assert all(set(card) == {"id", "similarity"} for card in metadata["shown"])
+    assert metadata["below_floor"] == 30
+    assert private_content not in repr(captured)
+
+
 def test_successful_runners_use_existing_limits_and_emit_content_free_events(
     monkeypatch,
 ):
@@ -417,6 +459,8 @@ def test_successful_runners_use_existing_limits_and_emit_content_free_events(
             "client": "codex",
             "result_count": 1,
             "top_similarity": 0.91,
+            "shown": [{"id": prior_id, "similarity": 0.91}],
+            "below_floor": 0,
         },
         {"channel": "mcp", "client": "codex"},
         {"channel": "mcp", "client": "codex", "artifact_index": 0},

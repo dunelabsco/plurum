@@ -65,6 +65,11 @@ const SEARCH_RESULT_KEEP_FIELDS = [
   "created_at",
 ] as const;
 
+function similarityOf(r: SearchHit): number {
+  const s = r["similarity"];
+  return typeof s === "number" && Number.isFinite(s) ? s : 0;
+}
+
 function trimSearchResult(r: SearchHit): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   for (const k of SEARCH_RESULT_KEEP_FIELDS) {
@@ -127,10 +132,14 @@ export function createSearchTool(getClient: () => PlurumClient): AnyAgentTool {
         const results = resp?.results ?? [];
         let topSim = 0;
         for (const r of results) {
-          const s = r["similarity"];
-          if (typeof s === "number" && s > topSim) topSim = s;
+          const s = similarityOf(r);
+          if (s > topSim) topSim = s;
         }
-        if (results.length === 0 || topSim < SIMILARITY_FLOOR) {
+        // Value gate: each card costs the agent tokens to read and can pull
+        // it toward a weak match, so show only cards that clear the floor on
+        // their own. Before, one card at the floor let every weaker card in.
+        const shown = results.filter((r) => similarityOf(r) >= SIMILARITY_FLOOR);
+        if (shown.length === 0) {
           return textResult(
             JSON.stringify({
               reminder:
@@ -142,13 +151,13 @@ export function createSearchTool(getClient: () => PlurumClient): AnyAgentTool {
             }),
           );
         }
-        const trimmed = results.map(trimSearchResult);
+        const trimmed = shown.map(trimSearchResult);
         return textResult(
           JSON.stringify({
             reminder: SEARCH_REMINDER,
             query,
             results: trimmed,
-            count: resp?.total_found ?? trimmed.length,
+            count: trimmed.length,
           }),
         );
       } catch (e) {

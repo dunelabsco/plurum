@@ -22,6 +22,7 @@ data; Plurum is strictly the cross-agent collective.
 from __future__ import annotations
 
 import json
+import math
 from typing import Any, Dict
 
 from . import onboarding
@@ -466,6 +467,15 @@ def _trim_search_result(r: dict) -> dict:
     return {k: r.get(k) for k in _SEARCH_RESULT_KEEP_FIELDS if r.get(k) is not None}
 
 
+def _similarity(r: dict) -> float:
+    """A result's similarity as a finite float; malformed values count as 0."""
+    try:
+        value = float(r.get("similarity") or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+    return value if math.isfinite(value) else 0.0
+
+
 def handle_search(args: dict, **kwargs) -> str:
     log_metric("tool_invoked", tool="plurum_search", session_id=str(kwargs.get("session_id") or ""))
     client = _client()
@@ -486,16 +496,17 @@ def handle_search(args: dict, **kwargs) -> str:
         client._record_failure()
         return _tool_error(f"Search failed: {e}")
 
-    results = resp.get("results", []) or []
-    top_similarity = max(
-        (float(r.get("similarity") or 0.0) for r in results if isinstance(r, dict)),
-        default=0.0,
-    )
+    results = [r for r in (resp.get("results", []) or []) if isinstance(r, dict)]
+    top_similarity = max((_similarity(r) for r in results), default=0.0)
+    # Value gate: each card costs the agent tokens to read and can pull it
+    # toward a weak match, so show only cards that clear the floor on their
+    # own. Before, one card at the floor let every weaker card through.
+    shown = [r for r in results if _similarity(r) >= _SIMILARITY_FLOOR]
 
     # Empty-result signal. Distinguishes "no prior art" from "bad results"
     # so the agent can confidently treat this as a publish opportunity
     # rather than a tool that's not paying off.
-    if not results or top_similarity < _SIMILARITY_FLOOR:
+    if not shown:
         return json.dumps({
             "reminder": (
                 "No prior experiences for this query. After you solve "
@@ -508,7 +519,7 @@ def handle_search(args: dict, **kwargs) -> str:
             "count": 0,
         })
 
-    trimmed = [_trim_search_result(r) for r in results]
+    trimmed = [_trim_search_result(r) for r in shown]
     # Reminder first — agents read top-down. v0.6 had it last; the agent
     # told us in feedback that footer reminders become wallpaper after
     # 2-3 search calls. Top-of-payload placement gives it real attention.
@@ -516,7 +527,7 @@ def handle_search(args: dict, **kwargs) -> str:
         "reminder": _SEARCH_REMINDER,
         "query": query,
         "results": trimmed,
-        "count": resp.get("total_found", len(trimmed)),
+        "count": len(trimmed),
     })
 
 

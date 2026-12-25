@@ -274,6 +274,64 @@ async def test_search_response_stays_within_requested_limit(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_search_hides_cards_below_the_floor_even_when_the_top_card_clears_it(
+    monkeypatch,
+):
+    from app.main import create_app
+    from app.mcp import auth, tools
+
+    rows = [
+        ("01", "strong01", 0.91),
+        ("02", "edge0001", 0.4),
+        ("03", "weak0001", 0.3999),
+        ("04", "keyword1", 0.0),
+        ("05", "broken01", "not-a-number"),
+    ]
+
+    class StubExperienceService:
+        def search(self, **_kwargs):
+            return {
+                "total_found": len(rows),
+                "results": [
+                    {
+                        "id": f"10000000-0000-0000-0000-0000000000{suffix}",
+                        "short_id": short_id,
+                        "goal": f"Goal {short_id}",
+                        "similarity": similarity,
+                    }
+                    for suffix, short_id, similarity in rows
+                ],
+            }
+
+    events = []
+    monkeypatch.setattr(auth, "validate_api_key", lambda _key: _agent())
+    monkeypatch.setattr(tools, "ExperienceService", StubExperienceService)
+    monkeypatch.setattr(
+        tools,
+        "log_event",
+        lambda event_type, **kwargs: events.append({"event_type": event_type, **kwargs}),
+    )
+
+    async with _mcp_session(create_app()) as session:
+        result = await session.call_tool(
+            "plurum_search",
+            {"query": "mixed relevance synthetic results"},
+        )
+
+    assert result.isError is False
+    assert [card["short_id"] for card in result.structuredContent["results"]] == [
+        "strong01",
+        "edge0001",
+    ]
+    assert result.structuredContent["count"] == 2
+    assert events[0]["metadata"]["shown"] == [
+        {"id": "10000000-0000-0000-0000-000000000001", "similarity": 0.91},
+        {"id": "10000000-0000-0000-0000-000000000002", "similarity": 0.4},
+    ]
+    assert events[0]["metadata"]["below_floor"] == 3
+
+
+@pytest.mark.asyncio
 async def test_detail_stubs_artifacts_and_artifact_fetch_returns_selected_source(
     monkeypatch,
 ):

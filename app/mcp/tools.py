@@ -392,6 +392,30 @@ def _log_mcp_event(
                     min(max(float(top_similarity), 0.0), 1.0),
                     3,
                 )
+            shown = metadata.get("shown")
+            if isinstance(shown, list):
+                safe_shown = []
+                for card in shown[:30]:
+                    card_id = _canonical_uuid(card, "id")
+                    card_similarity = card.get("similarity") if card_id else None
+                    if (
+                        isinstance(card_similarity, (int, float))
+                        and not isinstance(card_similarity, bool)
+                        and math.isfinite(float(card_similarity))
+                    ):
+                        safe_shown.append(
+                            {
+                                "id": card_id,
+                                "similarity": round(
+                                    min(max(float(card_similarity), 0.0), 1.0),
+                                    3,
+                                ),
+                            }
+                        )
+                safe_metadata["shown"] = safe_shown
+            below_floor = metadata.get("below_floor")
+            if isinstance(below_floor, int) and not isinstance(below_floor, bool):
+                safe_metadata["below_floor"] = min(max(below_floor, 0), 30)
         elif event_type == "get_artifact":
             artifact_index = metadata.get("artifact_index")
             if isinstance(artifact_index, int) and not isinstance(
@@ -722,7 +746,16 @@ def _run_search(
         (_similarity(result) for result in readable_results),
         default=0.0,
     )
-    if not readable_results or top_similarity < _SIMILARITY_FLOOR:
+    # Value gate: every card costs the agent tokens to read and can pull it
+    # toward a weak match, so a card is shown only if it clears the same
+    # relevance bar a whole search must clear. Before, one card at the floor
+    # let every weaker card through with it.
+    shown = [
+        result
+        for result in readable_results
+        if _similarity(result) >= _SIMILARITY_FLOOR
+    ]
+    if not shown:
         result = _ensure_secret_free_result(
             {
                 "reminder": _NO_RESULTS_REMINDER,
@@ -733,10 +766,7 @@ def _run_search(
             }
         )
     else:
-        trimmed = [
-            _trim_search_result(search_result)
-            for search_result in readable_results
-        ]
+        trimmed = [_trim_search_result(search_result) for search_result in shown]
         total_found = response.get("total_found")
         count = (
             total_found
@@ -760,6 +790,14 @@ def _run_search(
         metadata={
             "result_count": result["count"],
             "top_similarity": round(top_similarity, 3),
+            # Which cards the agent saw, and at what similarity, so the
+            # relevance bar can be set from how often shown cards are
+            # opened and work (get_experience / report_outcome events).
+            "shown": [
+                {"id": card.get("id"), "similarity": _similarity(card)}
+                for card in shown
+            ],
+            "below_floor": len(readable_results) - len(shown),
         },
     )
     return result
