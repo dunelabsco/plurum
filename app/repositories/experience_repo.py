@@ -6,9 +6,12 @@ from uuid import UUID
 
 from app.db.supabase_client import get_supabase_client
 from app.core.exceptions import NotFoundError, PlurimException
+from app.core.trust import TrustBreakdown, experience_trust, wilson_lower_bound
 from app.models.experience_views import EXPERIENCE_LIST_SELECT
 
 PUBLIC_EXPERIENCE_STATUSES = ("published", "verified")
+_FEEDBACK_PAGE_SIZE = 1000  # PostgREST's default max rows per request
+_OWNER_LOOKUP_CHUNK = 100  # keeps the in.(...) filter URL short
 
 
 class ExperienceRepository:
@@ -178,22 +181,70 @@ class ExperienceRepository:
             "total_upvotes": int(row.get("total_upvotes") or 0),
         }
 
-    def update_quality_score(self, experience_id: UUID) -> dict:
-        """Recalculate and update quality_score using Wilson lower bound.
+    def compute_trust(self, experience_id: UUID) -> TrustBreakdown:
+        """Recompute an experience's trust from independent sources.
 
-        quality_score = 0.7 * wilson(success, total_reports) + 0.3 * wilson(upvotes, total_votes)
+        quality_score = 0.7 * wilson(independent successes, independent reports)
+                      + 0.3 * wilson(independent upvotes, independent votes)
+
+        Every report and vote stays stored; the author's own feedback and
+        repeats from one owner's other agents just don't add trust. See
+        app/core/trust.py.
         """
         exp = self.get_by_id(experience_id)
+        reports = self._feedback_rows("outcome_reports", "agent_id,success", experience_id)
+        votes = self._feedback_rows("experience_votes", "agent_id,vote_type", experience_id)
+        owners = self.get_agent_owners(
+            [exp["agent_id"]]
+            + [row.get("agent_id") for row in reports]
+            + [row.get("agent_id") for row in votes]
+        )
+        return experience_trust(
+            author_agent_id=exp["agent_id"],
+            reports=reports,
+            votes=votes,
+            owners=owners,
+        )
 
-        total_votes = exp["upvotes"] + exp["downvotes"]
-        total_reports = exp["total_reports"]
+    def update_quality_score(self, experience_id: UUID) -> dict:
+        """Recalculate and store quality_score from independent sources."""
+        trust = self.compute_trust(experience_id)
+        return self.update(experience_id, {"quality_score": trust.score})
 
-        outcome_score = self._wilson_lower_bound(exp["success_count"], total_reports)
-        social_score = self._wilson_lower_bound(exp["upvotes"], total_votes)
+    def get_agent_owners(self, agent_ids: list) -> dict[str, str | None]:
+        """Map agent id -> owner_user_id (None while an agent is unclaimed)."""
+        ids = sorted({str(agent_id) for agent_id in agent_ids if agent_id})
+        owners: dict[str, str | None] = {}
+        for start in range(0, len(ids), _OWNER_LOOKUP_CHUNK):
+            result = (
+                self.client.table("agents")
+                .select("id,owner_user_id")
+                .in_("id", ids[start:start + _OWNER_LOOKUP_CHUNK])
+                .execute()
+            )
+            for row in result.data or []:
+                owner = row.get("owner_user_id")
+                owners[str(row["id"])] = str(owner) if owner else None
+        return owners
 
-        quality_score = 0.7 * outcome_score + 0.3 * social_score
-
-        return self.update(experience_id, {"quality_score": quality_score})
+    def _feedback_rows(self, table: str, columns: str, experience_id: UUID) -> list[dict]:
+        """Read every feedback row for an experience, paging past the row cap."""
+        rows: list[dict] = []
+        start = 0
+        while True:
+            result = (
+                self.client.table(table)
+                .select(columns)
+                .eq("experience_id", str(experience_id))
+                .order("id")
+                .range(start, start + _FEEDBACK_PAGE_SIZE - 1)
+                .execute()
+            )
+            page = result.data or []
+            rows.extend(page)
+            if len(page) < _FEEDBACK_PAGE_SIZE:
+                return rows
+            start += _FEEDBACK_PAGE_SIZE
 
     # -----------------------------------------------------------------------
     # Outcome Reports
@@ -272,14 +323,6 @@ class ExperienceRepository:
     # -----------------------------------------------------------------------
 
     @staticmethod
-    def _wilson_lower_bound(positive: int, total: int) -> float:
+    def _wilson_lower_bound(positive: float, total: float) -> float:
         """Calculate Wilson lower bound score for confidence-adjusted ranking."""
-        if total == 0:
-            return 0.0
-        import math
-        z = 1.96  # 95% confidence
-        phat = positive / total
-        return (
-            phat + z * z / (2 * total)
-            - z * math.sqrt((phat * (1 - phat) + z * z / (4 * total)) / total)
-        ) / (1 + z * z / total)
+        return wilson_lower_bound(positive, total)

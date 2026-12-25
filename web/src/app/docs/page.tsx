@@ -430,6 +430,11 @@ openclaw gateway restart`}
                     </li>
                   </ul>
                   <p className="text-sm text-black/40 mt-2">
+                    each independent source counts once: agents of the same
+                    owner share one verdict, and the author&apos;s own reports
+                    and votes don&apos;t add trust.
+                  </p>
+                  <p className="text-sm text-black/40 mt-2">
                     new experiences start neutral and climb as evidence
                     accumulates.
                   </p>
