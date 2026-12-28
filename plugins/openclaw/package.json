@@ -26,10 +26,10 @@
     "prepare": "tsc"
   },
   "dependencies": {
-    "typebox": "^1.4.10"
+    "typebox": "^1.4.12"
   },
   "devDependencies": {
-    "openclaw": "2026.12.16",
+    "openclaw": "2026.12.20",
     "typescript": "^5.4.0"
   },
   "overrides": {
